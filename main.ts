@@ -7,8 +7,8 @@ import { join } from 'node:path';
 
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const OPT = { glu: 1, decay0: 0.8 }; // glucose-style restarts, VSIDS decay ramping 0.80 -> 0.95
-const TOTAL_WORK = 1.8e8; // propagation steps for the whole set
+const OPT = { glu: 1, decay0: 0.8, tier: 1 }; // glucose restarts, VSIDS decay 0.80 -> 0.95, three-tier learnt clause database
+const TOTAL_WORK = 2.9e8; // propagation steps for the whole set
 
 function parse(text) {
   const L = text.split('\n');
@@ -50,19 +50,45 @@ class Solver {
   init() {
     const n = this.n, N2 = 2 * n;
     this.assign = new Int8Array(n);
+    this.val = new Int8Array(2 * n);
     this.level = new Int32Array(n);
     this.reason = new Int32Array(n).fill(-1);
     this.trail = new Int32Array(n); this.tl = 0; this.qhead = 0;
     this.lim = [];
     this.act = new Float64Array(n); this.inc = 1;
-    this.phase = new Int8Array(n);
+    this.phase = new Int8Array(n).fill(OPT.ph1 ? 1 : 0);
     this.seen = new Uint8Array(n);
     this.heap = new Int32Array(n); this.hpos = new Int32Array(n).fill(-1); this.hn = 0;
-    this.watches = new Array(N2); this.bins = new Array(N2);
-    for (let i = 0; i < N2; i++) { this.watches[i] = []; this.bins[i] = []; }
+    this.watches = new Array(N2); this.bins = new Array(N2); this.wl = new Int32Array(N2);
+    for (let i = 0; i < N2; i++) { this.watches[i] = new Int32Array(4); this.bins[i] = []; }
     this.nDec = OPT.cells ? this.nCells : n;
     for (let v = 0; v < this.nDec; v++) this.heapInsert(v);
-    for (const lits of this.pending) this.attach(this.alloc(lits, false, 0));
+    // original binary and ternary clauses live in static CSR lists, the rest in watch lists
+    const bc = new Int32Array(N2 + 1), tc = new Int32Array(N2 + 1);
+    const refs = [];
+    for (const lits of this.pending) {
+      const c = this.alloc(lits, false, 0);
+      refs.push(c);
+      if (lits.length === 2) { bc[lits[0]] += 2; bc[lits[1]] += 2; }
+      else if (lits.length === 3 && OPT.ter !== 0) { tc[lits[0]] += 3; tc[lits[1]] += 3; tc[lits[2]] += 3; }
+      else this.attach(c);
+    }
+    const bs = new Int32Array(N2 + 1), ts = new Int32Array(N2 + 1);
+    for (let i = 0; i < N2; i++) { bs[i + 1] = bs[i] + bc[i]; ts[i + 1] = ts[i] + tc[i]; }
+    const bd = new Int32Array(bs[N2]), td = new Int32Array(ts[N2]);
+    const bp = bs.slice(0, N2), tp = ts.slice(0, N2);
+    const ar = this.ar;
+    for (const c of refs) {
+      const sz = ar[c];
+      if (sz === 2) { const a = ar[c + 3], b = ar[c + 4]; bd[bp[a]++] = b; bd[bp[a]++] = c; bd[bp[b]++] = a; bd[bp[b]++] = c; }
+      else if (sz === 3 && OPT.ter !== 0) {
+        const a = ar[c + 3], b = ar[c + 4], d = ar[c + 5];
+        td[tp[a]++] = b; td[tp[a]++] = d; td[tp[a]++] = c;
+        td[tp[b]++] = a; td[tp[b]++] = d; td[tp[b]++] = c;
+        td[tp[d]++] = a; td[tp[d]++] = b; td[tp[d]++] = c;
+      }
+    }
+    this.bs = bs; this.bd = bd; this.ts = ts; this.td = td;
     this.pending = null;
     for (const u of this.units) {
       const val = this.lv(u);
@@ -74,65 +100,101 @@ class Solver {
   attach(c) {
     const ar = this.ar, a = ar[c + 3], b = ar[c + 4];
     if (ar[c] === 2) { this.bins[a].push(b, c); this.bins[b].push(a, c); }
-    else { this.watches[a].push(c, b); this.watches[b].push(c, a); }
+    else { this.wpush(a, c, b); this.wpush(b, c, a); }
+  }
+  wpush(l, c, b) {
+    let w = this.watches[l]; const n = this.wl[l];
+    if (n + 2 > w.length) { const x = new Int32Array(w.length * 2); x.set(w); this.watches[l] = w = x; }
+    w[n] = c; w[n + 1] = b; this.wl[l] = n + 2;
   }
   lv(l) { const a = this.assign[l >> 1]; return l & 1 ? -a : a; }
   enqueue(l, r) {
     const v = l >> 1;
     this.assign[v] = l & 1 ? -1 : 1;
+    this.val[l] = 1; this.val[l ^ 1] = -1;
     this.level[v] = this.lim.length;
     this.reason[v] = r;
     this.trail[this.tl++] = l;
   }
   propagate() {
-    const assign = this.assign, level = this.level, reason = this.reason, trail = this.trail, watches = this.watches, bins = this.bins;
+    const val = this.val, assign = this.assign, level = this.level, reason = this.reason, trail = this.trail, watches = this.watches, bins = this.bins;
+    const bs = this.bs, bd = this.bd, ts = this.ts, td = this.td, wl = this.wl;
     const ar = this.ar;
     const dl = this.lim.length;
     let tl = this.tl, qhead = this.qhead, work = 0, confl = -1;
     outer: while (qhead < tl) {
       const p = trail[qhead++];
       const f = p ^ 1;
+      work += 1 + ((bs[f + 1] - bs[f] + bins[f].length) >> 3);
+      for (let i = bs[f], e = bs[f + 1]; i < e; i += 2) {
+        const q = bd[i];
+        const vq = val[q];
+        if (vq === 0) { const v = q >> 1; val[q] = 1; val[q ^ 1] = -1; assign[v] = q & 1 ? -1 : 1; level[v] = dl; reason[v] = bd[i + 1]; trail[tl++] = q; continue; }
+        if (vq === -1) { confl = bd[i + 1]; break outer; }
+      }
       const bl = bins[f];
-      work += 1 + (bl.length >> 3);
       for (let i = 0; i < bl.length; i += 2) {
         const q = bl[i];
-        const a = assign[q >> 1];
-        if (a === 0) { const v = q >> 1; assign[v] = q & 1 ? -1 : 1; level[v] = dl; reason[v] = bl[i + 1]; trail[tl++] = q; continue; }
-        if ((q & 1 ? -a : a) === -1) { confl = bl[i + 1]; break outer; }
+        const vq = val[q];
+        if (vq === 0) { const v = q >> 1; val[q] = 1; val[q ^ 1] = -1; assign[v] = q & 1 ? -1 : 1; level[v] = dl; reason[v] = bl[i + 1]; trail[tl++] = q; continue; }
+        if (vq === -1) { confl = bl[i + 1]; break outer; }
+      }
+      {
+        const e = ts[f + 1];
+        for (let i = ts[f]; i < e; i += 3) {
+          const qa = td[i];
+          const va = val[qa];
+          if (va === 1) continue;
+          const qb = td[i + 1];
+          const vb = val[qb];
+          if (vb === 1) continue;
+          if (va === -1) {
+            if (vb === -1) { confl = td[i + 2]; break outer; }
+            val[qb] = 1; val[qb ^ 1] = -1; const v = qb >> 1; assign[v] = qb & 1 ? -1 : 1; level[v] = dl; reason[v] = td[i + 2]; trail[tl++] = qb;
+          } else if (vb === -1) {
+            val[qa] = 1; val[qa ^ 1] = -1; const v = qa >> 1; assign[v] = qa & 1 ? -1 : 1; level[v] = dl; reason[v] = td[i + 2]; trail[tl++] = qa;
+          }
+        }
       }
       const ws = watches[f];
       let i = 0, j = 0;
-      const n = ws.length;
+      const n = wl[f];
       while (i < n) {
         const cr = ws[i], blk = ws[i + 1];
         i += 2;
-        let a = assign[blk >> 1];
-        if ((blk & 1 ? -a : a) === 1) { ws[j++] = cr; ws[j++] = blk; continue; }
-        if (ar[cr + 1] & 2) continue; // deleted
-        work++;
+        if (val[blk] === 1) { ws[j++] = cr; ws[j++] = blk; continue; }
+        const fl = ar[cr + 1];
+        if (fl & 10) { if (fl & 2) continue; ws[j++] = cr; ws[j++] = blk; continue; }
         const c0 = cr + 3;
         if (ar[c0] === f) { ar[c0] = ar[c0 + 1]; ar[c0 + 1] = f; }
         const first = ar[c0];
-        a = assign[first >> 1];
-        if (first !== blk && (first & 1 ? -a : a) === 1) { ws[j++] = cr; ws[j++] = first; continue; }
+        const vf = val[first];
+        if (first !== blk && vf === 1) { ws[j++] = cr; ws[j++] = first; continue; }
         const end = c0 + ar[cr];
         let found = false;
-        for (let k = c0 + 2; k < end; k++) {
+        let k = c0 + 2;
+        for (; k < end; k++) {
           const q = ar[k];
-          const b = assign[q >> 1];
-          if ((q & 1 ? -b : b) !== -1) { ar[c0 + 1] = q; ar[k] = f; watches[q].push(cr, first); found = true; break; }
+          if (val[q] !== -1) {
+            ar[c0 + 1] = q; ar[k] = f;
+            let w = watches[q]; const m = wl[q];
+            if (m + 2 > w.length) { const x = new Int32Array(w.length * 2); x.set(w); watches[q] = w = x; }
+            w[m] = cr; w[m + 1] = first; wl[q] = m + 2;
+            found = true; break;
+          }
         }
+        work += (k - c0) >> 4;
         if (found) continue;
         ws[j++] = cr; ws[j++] = first;
-        if (a === 0) { const v = first >> 1; assign[v] = first & 1 ? -1 : 1; level[v] = dl; reason[v] = cr; trail[tl++] = first; }
+        if (vf === 0) { val[first] = 1; val[first ^ 1] = -1; const v = first >> 1; assign[v] = first & 1 ? -1 : 1; level[v] = dl; reason[v] = cr; trail[tl++] = first; }
         else {
           confl = cr;
           while (i < n) ws[j++] = ws[i++];
-          ws.length = j;
+          wl[f] = j;
           break outer;
         }
       }
-      ws.length = j;
+      wl[f] = j;
     }
     this.work += work;
     this.tl = tl;
@@ -186,7 +248,7 @@ class Solver {
     const stop = this.lim[lvl];
     for (let i = this.tl - 1; i >= stop; i--) {
       const l = this.trail[i], v = l >> 1;
-      this.assign[v] = 0;
+      this.assign[v] = 0; this.val[l] = 0; this.val[l ^ 1] = 0;
       this.reason[v] = -1;
       this.phase[v] = l & 1 ? 0 : 1;
       if (v < this.nDec) this.heapInsert(v);
@@ -199,9 +261,20 @@ class Solver {
     const dl = this.lim.length;
     const learnt = [0];
     const toClear = [];
-    let pathC = 0, p = -1, idx = this.tl - 1;
+    let pathC = 0, p = -1, idx = this.tl - 1, aw = 0;
     do {
+      if (ar[confl + 1] & 1) {
+        ar[confl + 1] |= 4;
+        if (OPT.dlbd && ar[confl + 2] > 2) {
+          const stamp = this.lbdStamp ?? (this.lbdStamp = new Int32Array(this.n + 1));
+          const T = (this.lbdT = (this.lbdT ?? 0) + 1);
+          let nl = 0; const sz0 = ar[confl];
+          for (let k = 0; k < sz0; k++) { const lv = level[ar[confl + 3 + k] >> 1]; if (stamp[lv] !== T) { stamp[lv] = T; nl++; } }
+          if (nl + 1 < ar[confl + 2]) ar[confl + 2] = nl;
+        }
+      }
       const sz = ar[confl], c0 = confl + 3;
+      aw += 2 + (sz >> 1);
       for (let k = 0; k < sz; k++) {
         const q = ar[c0 + k], v = q >> 1;
         if (p !== -1 && v === p >> 1) continue;
@@ -257,6 +330,7 @@ class Solver {
       if (keep) learnt[j++] = learnt[i];
     }
     learnt.length = j;
+    this.work += 2 * aw + 2 * toClear.length;
     for (const v of toClear) seen[v] = 0;
     let bt = 0;
     if (learnt.length > 1) {
@@ -272,6 +346,7 @@ class Solver {
     return { learnt, bt, lbd };
   }
   reduce() {
+    if (OPT.tier) return this.reduceTier();
     const ar = this.ar;
     const ids = this.learnts.filter((c) => !(ar[c + 1] & 2));
     ids.sort((a, b) => ar[b + 2] - ar[a + 2] || a - b);
@@ -285,11 +360,117 @@ class Solver {
     }
     this.learnts = keep;
   }
+  reduceTier() {
+    const ar = this.ar, keep = [], local = [];
+    const T2 = OPT.tier2 ?? 6;
+    for (const c of this.learnts) {
+      if (ar[c + 1] & 2) continue;
+      const lbd = ar[c + 2];
+      if (lbd <= 2) { keep.push(c); continue; }
+      if (lbd <= T2 && (ar[c + 1] & 4)) { ar[c + 1] &= ~4; keep.push(c); continue; }
+      local.push(c);
+    }
+    local.sort((a, b) => (ar[a + 1] & 4) - (ar[b + 1] & 4) || ar[b + 2] - ar[a + 2] || a - b);
+    const cut = local.length >> 1;
+    for (let i = 0; i < local.length; i++) {
+      const c = local[i];
+      const locked = this.reason[ar[c + 3] >> 1] === c || this.reason[ar[c + 4] >> 1] === c;
+      if (i < cut && !locked) ar[c + 1] |= 2;
+      else { ar[c + 1] &= ~4; keep.push(c); }
+    }
+    this.learnts = keep;
+  }
+  // failed-literal probing at level 0 over cell variables; also units implied by both phases
+  probe(maxRounds) {
+    if (this.unsat || this.lim.length) return 0;
+    let found = 0;
+    const mark = new Int32Array(2 * this.n); let stamp = 0;
+    for (let round = 0; round < maxRounds; round++) {
+      let changed = 0;
+      for (let v = 0; v < this.nCells; v++) {
+        if (this.assign[v] !== 0) continue;
+        const units = [];
+        this.lim.push(this.tl); const base = this.tl;
+        this.enqueue(2 * v, -1);
+        let c = this.propagate();
+        stamp++;
+        if (c === -1) for (let i = base + 1; i < this.tl; i++) mark[this.trail[i]] = stamp;
+        this.cancelUntil(0);
+        if (c !== -1) units.push(2 * v + 1);
+        else {
+          this.lim.push(this.tl);
+          this.enqueue(2 * v + 1, -1);
+          const c2 = this.propagate();
+          if (c2 !== -1) units.push(2 * v);
+          else for (let i = base + 1; i < this.tl; i++) if (mark[this.trail[i]] === stamp) units.push(this.trail[i]);
+          this.cancelUntil(0);
+        }
+        for (const u of units) {
+          if (this.lv(u) === 1) continue;
+          if (this.lv(u) === -1) { this.unsat = true; return found; }
+          this.enqueue(u, -1); found++; changed++;
+          if (this.propagate() !== -1) { this.unsat = true; return found; }
+        }
+      }
+      if (!changed) break;
+    }
+    return found;
+  }
+  vivify(maxWork) {
+    if (this.lim.length) return;
+    const ar = this.ar, stop = this.work + maxWork;
+    const cand = this.learnts.filter((c) => !(ar[c + 1] & 18) && ar[c + 2] <= (OPT.vivT ?? 6));
+    cand.sort((a, b) => ar[a + 2] - ar[b + 2] || b - a);
+    const keep = new Set(), add = [];
+    for (const c of cand) {
+      if (this.work > stop) break;
+      if (ar[c + 1] & 2) continue;
+      ar[c + 1] |= 16 | 8;
+      const sz = ar[c], lits = [];
+      for (let k = 0; k < sz; k++) lits.push(ar[c + 3 + k]);
+      let sat = false;
+      for (const l of lits) if (this.val[l] === 1 && this.level[l >> 1] === 0) sat = true;
+      if (sat) { ar[c + 1] = (ar[c + 1] & ~8) | 2; continue; }
+      const nw = [];
+      let shorten = false;
+      for (const l of lits) {
+        const v = this.val[l];
+        if (v === 1) { nw.push(l); shorten = nw.length < sz; break; }
+        if (v === -1) { if (this.level[l >> 1] > 0) shorten = true; continue; }
+        nw.push(l);
+        this.lim.push(this.tl);
+        this.enqueue(l ^ 1, -1);
+        if (this.propagate() !== -1) { shorten = nw.length < sz; break; }
+      }
+      this.cancelUntil(0);
+      ar[c + 1] &= ~8;
+      if (!shorten) {
+        // drop literals false at level 0 only matter little; keep clause
+        continue;
+      }
+      ar[c + 1] |= 2;
+      this.vivShort = (this.vivShort ?? 0) + 1;
+      if (nw.length === 0) { this.unsat = true; return; }
+      if (nw.length === 1) {
+        if (this.val[nw[0]] === 0) { this.enqueue(nw[0], -1); if (this.propagate() !== -1) { this.unsat = true; return; } }
+        continue;
+      }
+      // put non-false literals first for watching
+      nw.sort((a, b) => (this.val[a] === -1) - (this.val[b] === -1));
+      const nc = this.alloc(nw, true, Math.min(ar[c + 2], nw.length - 1));
+      ar[nc + 1] |= 16;
+      if (nw.length > 2) add.push(nc);
+      if (nw.length === 2) { this.bins[nw[0]].push(nw[1], nc); this.bins[nw[1]].push(nw[0], nc); }
+      else this.attach(nc);
+      if (this.val[nw[1]] === -1 && this.val[nw[0]] === 0) { this.enqueue(nw[0], nc); if (this.propagate() !== -1) { this.unsat = true; return; } }
+    }
+    for (const c of add) this.learnts.push(c);
+  }
   solve(budget) {
     if (this.unsat) return false;
     const stopAt = this.work + budget;
     const luby = (x) => { let size = 1, seq = 0; while (size < x + 1) { seq++; size = 2 * size + 1; } while (size - 1 !== x) { size = (size - 1) >> 1; seq--; x = x % size; } return 1 << seq; };
-    if (this.restartAt === undefined) { this.conflicts = 0; this.restarts = 0; this.nextReduce = 2000; this.reduces = 0; this.sinceRestart = 0; this.restartAt = 100; this.fastE = 0; this.slowE = 0; this.decay = OPT.decay0 ?? 0.95; this.bestTl = 0; this.target = new Int8Array(this.n).fill(2); }
+    if (this.restartAt === undefined) { this.conflicts = 0; this.restarts = 0; this.nextReduce = OPT.r0 ?? 2000; this.reduces = 0; this.sinceRestart = 0; this.restartAt = 100; this.fastE = 0; this.slowE = 0; this.decay = OPT.decay0 ?? 0.95; this.bestTl = 0; this.target = new Int8Array(this.n).fill(2); this.stable = false; this.modeLen = OPT.modeLen ?? 3000; this.modeEnd = OPT.modes ? this.modeLen : Infinity; this.sRestarts = 0; }
     for (;;) {
       const confl = this.propagate();
       if (confl !== -1) {
@@ -306,18 +487,34 @@ class Solver {
         }
         this.fastE += (lbd - this.fastE) / 32; this.slowE += (lbd - this.slowE) / 4096;
         this.decay = Math.min(OPT.decayMax ?? 0.95, this.decay + (this.conflicts % 5000 === 0 ? 0.01 : 0));
-        this.inc /= this.decay;
-        if (this.conflicts >= this.nextReduce) { this.reduces++; this.nextReduce = this.conflicts + 2000 + 300 * this.reduces; this.reduce(); }
+        this.inc /= this.stable ? (OPT.sDecay ?? 0.95) : this.decay;
+        if (this.conflicts >= this.nextReduce) { this.vivPending = true; this.reduces++; this.nextReduce = this.conflicts + (OPT.r0 ?? 2000) + (OPT.r1 ?? 300) * this.reduces; this.reduce(); }
         continue;
       }
       if (this.work > stopAt) return null;
-      if (OPT.glu ? (this.sinceRestart >= 50 && this.fastE * (OPT.K ?? 0.8) > this.slowE) : this.sinceRestart >= this.restartAt) {
+      if (this.conflicts >= this.modeEnd) {
+        this.stable = !this.stable;
+        if (!this.stable) this.modeLen = Math.floor(this.modeLen * (OPT.modeGrow ?? 1.5));
+        this.modeEnd = this.conflicts + this.modeLen;
+        this.sinceRestart = 0; this.sRestarts = 0; this.bestTl = 0;
+        this.cancelUntil(0);
+        continue;
+      }
+      if (this.stable) {
+        if (this.sinceRestart >= (OPT.sBase ?? 512) * luby(this.sRestarts)) {
+          this.sRestarts++; this.sinceRestart = 0;
+          this.cancelUntil(0);
+          continue;
+        }
+      } else if (OPT.glu ? (this.sinceRestart >= 50 && this.fastE * (OPT.K ?? 0.8) > this.slowE) : this.sinceRestart >= this.restartAt) {
         this.restarts++; this.sinceRestart = 0; this.restartAt = 100 * luby(this.restarts);
         this.cancelUntil(0);
+        if (OPT.viv && this.vivPending) { this.vivPending = false; this.vivify(OPT.viv); if (this.unsat) return false; }
         if (OPT.tgt && this.restarts % (OPT.tgtR ?? 20) === 0) this.bestTl = 0;
         continue;
       }
-      if (OPT.tgt && this.tl > this.bestTl) {
+      const useT = OPT.tgt || (this.stable && OPT.stgt !== 0);
+      if (useT && this.tl > this.bestTl) {
         this.bestTl = this.tl;
         for (let i = 0; i < this.tl; i++) { const l = this.trail[i]; this.target[l >> 1] = l & 1 ? 0 : 1; }
       }
@@ -326,7 +523,7 @@ class Solver {
       if (v < 0) { for (let u = this.nDec; u < this.n; u++) if (this.assign[u] === 0) { v = u; break; } }
       if (v < 0) return true;
       this.lim.push(this.tl);
-      this.enqueue(2 * v + ((OPT.tgt && this.target[v] !== 2 ? this.target[v] : this.phase[v]) ? 0 : 1), -1);
+      this.enqueue(2 * v + ((useT && this.target[v] !== 2 ? this.target[v] : this.phase[v]) ? 0 : 1), -1);
     }
   }
 }
@@ -404,7 +601,69 @@ function lineProb(line, L, clue, prob) {
 
 
 // ---------------------------------------------------------------- encoding
+function encodeReg(P) {
+  const { W, H, rows, cols } = P;
+  const S = new Solver();
+  for (let i = 0; i < W * H; i++) S.newVar();
+  S.nCells = W * H;
+  const line = (cells, clue) => {
+    const L = cells.length, k = clue.length;
+    if (k === 0) { for (const c of cells) S.addClause([2 * c + 1]); return; }
+    // states: 0 = G0; then per block: F states, then G_j
+    const isF = [false];
+    for (const b of clue) { for (let t = 0; t < b; t++) isF.push(true); isF.push(false); }
+    const T = isF.length; // accept: T-2 (last F) and T-1 (G_k)
+    const lo = (q) => q, hi = (q) => (q === T - 1 ? L : L - (T - 2 - q));
+    // var E[i][q] for i in 0..L
+    const E = [];
+    for (let i = 0; i <= L; i++) {
+      const row = new Int32Array(T).fill(-1);
+      for (let q = 0; q < T; q++) if (i >= lo(q) && i <= hi(q)) row[q] = S.newVar();
+      E.push(row);
+    }
+    const e = (i, q) => (q < 0 || q >= T ? -1 : E[i][q]);
+    S.addClause([2 * e(0, 0)]);
+    for (let q = 0; q < T; q++) if (E[L][q] >= 0 && q < T - 2) S.addClause([2 * E[L][q] + 1]);
+    for (let i = 0; i < L; i++) {
+      const x = 2 * cells[i];
+      const fl = [x + 1], gl = [x];
+      for (let q = 0; q < T; q++) {
+        const v = E[i + 1][q];
+        if (v >= 0) {
+          (isF[q] ? fl : gl).push(2 * v);
+          // type of state after reading cell i fixes the cell
+          S.addClause([2 * v + 1, isF[q] ? x : x + 1]);
+          // backward support
+          const preds = [];
+          if (isF[q]) { if (e(i, q - 1) >= 0) preds.push(2 * e(i, q - 1)); }
+          else { if (e(i, q) >= 0) preds.push(2 * e(i, q)); if (q > 0 && e(i, q - 1) >= 0) preds.push(2 * e(i, q - 1)); }
+          S.addClause([2 * v + 1, ...preds]);
+        }
+        const u = E[i][q];
+        if (u < 0) continue;
+        // forward
+        if (isF[q]) {
+          const nxt = isF[q + 1];
+          const t = e(i + 1, q + 1);
+          if (nxt) { S.addClause(t >= 0 ? [2 * u + 1, 2 * t] : [2 * u + 1]); }
+          else { S.addClause(t >= 0 ? [2 * u + 1, 2 * t] : [2 * u + 1]); }
+        } else {
+          const stay = e(i + 1, q), go = e(i + 1, q + 1);
+          S.addClause(stay >= 0 ? [2 * u + 1, x, 2 * stay] : [2 * u + 1, x]);
+          S.addClause(go >= 0 && isF[q + 1] ? [2 * u + 1, x + 1, 2 * go] : [2 * u + 1, x + 1]);
+        }
+      }
+      S.addClause(fl); S.addClause(gl);
+    }
+  };
+  for (let y = 0; y < H; y++) line(Array.from({ length: W }, (_, x) => y * W + x), rows[y]);
+  for (let x = 0; x < W; x++) line(Array.from({ length: H }, (_, y) => y * W + x), cols[x]);
+  S.init();
+  return S;
+}
+
 function encode(P) {
+  if (OPT.enc === 'reg') return encodeReg(P);
   const { W, H, rows, cols } = P;
   const S = new Solver();
   for (let i = 0; i < W * H; i++) S.newVar();
@@ -438,6 +697,17 @@ function encode(P) {
       for (let s = lo[j]; s < hi[j]; s++) add([not(B(j, s)), B(j, s + 1)]);
       if (j + 1 < k) for (let t = lo[j + 1]; t < hi[j + 1]; t++) add([not(B(j + 1, t)), B(j, t - clue[j] - 1)]);
       for (let c = lo[j]; c < hi[j] + clue[j]; c++) add([not(B(j, c)), B(j, c - clue[j]), x(c)]);
+    }
+    if (OPT.enc === 'ord2') {
+      const cov = Array.from({ length: L }, () => [x(0) ^ 1]);
+      for (let c = 0; c < L; c++) cov[c] = [x(c) ^ 1];
+      for (let j = 0; j < k; j++) for (let c = lo[j]; c < hi[j] + clue[j]; c++) {
+        const y = 2 * S.newVar();
+        add([y ^ 1, B(j, c)]); add([y ^ 1, not(B(j, c - clue[j]))]); add([not(B(j, c)), B(j, c - clue[j]), y]);
+        add([y ^ 1, x(c)]);
+        cov[c].push(y);
+      }
+      for (let c = 0; c < L; c++) add(cov[c]);
     }
     for (let j = -1; j < k; j++) {
       for (let c = 0; c < L; c++) {
